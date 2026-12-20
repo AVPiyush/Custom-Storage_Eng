@@ -1,5 +1,5 @@
-from storage_engine.codec import OP_DELETE, OP_PUT
-from storage_engine.wal import WriteAheadLog
+from codec import OP_DELETE, OP_PUT
+from wal import WriteAheadLog
 
 
 class StorageEngine:
