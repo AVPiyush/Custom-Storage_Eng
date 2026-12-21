@@ -3,6 +3,7 @@ from typing import Iterator
 
 from .codec import OP_DELETE, OP_PUT, Record, encode_record, read_next_record
 
+
 class WriteAheadLog:
     def __init__(self, path: str) -> None:
         parent = os.path.dirname(os.path.abspath(path))
@@ -23,9 +24,11 @@ class WriteAheadLog:
         self._file.flush()
         os.fsync(self._file.fileno())
         return offset
+
     def read_at(self, offset: int) -> Record | None:
         self._file.seek(offset)
         return read_next_record(self._file)
+
     def replay(self) -> Iterator[Record]:
         self._file.seek(0)
         while True:
@@ -33,6 +36,13 @@ class WriteAheadLog:
             if rec is None:
                 break
             yield rec
+
+    def reset(self) -> None:
+        """Clears the WAL after its contents have been safely flushed to an SSTable."""
+        self._file.seek(0)
+        self._file.truncate(0)
+        self._file.flush()
+        os.fsync(self._file.fileno())
 
     def close(self) -> None:
         if not self._file.closed:

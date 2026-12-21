@@ -1,33 +1,84 @@
-from codec import OP_DELETE, OP_PUT
-from wal import WriteAheadLog
+from pathlib import Path
+
+from .codec import OP_DELETE, OP_PUT
+from storage_engine.memtable import MemTable
+from storage_engine.sstables import SSTable  # or storage_engine.sstable depending on your filename
+from .wal import WriteAheadLog
 
 
 class StorageEngine:
-    def __init__(self, log_path: str = "data/store.log") -> None:
-        self.wal = WriteAheadLog(log_path)
-        # Maps key -> byte offset in log; None means deleted (tombstone)
-        self._offsets: dict[str, int | None] = {}
-        self._recover()
+    def __init__(
+        self,
+        data_dir: str = "data",
+        memtable_max_entries: int = 100,
+        ) -> None:
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.memtable_max_entries = memtable_max_entries
 
-    def _recover(self) -> None:
+        # Kept for Milestone 3 crash safety (WAL before MemTable writes)
+        self.wal = WriteAheadLog(str(self.data_dir / "store.wal"))
+        self.memtable = MemTable(max_entries=memtable_max_entries)
+
+        # Ordered newest-to-oldest: index 0 is the most recently flushed SSTable
+        self.sstables: list[SSTable] = []
+        self._next_sst_id = 1
+
+        self._load_existing_sstables()
+        self._recover_from_wal()
+
+    def _load_existing_sstables(self) -> None:
+        existing = sorted(self.data_dir.glob("sstable_*.sst"))
+        if not existing:
+            return
+        for path in reversed(existing):
+            self.sstables.append(SSTable(path))
+
+        last_num = int(existing[-1].stem.split("_")[1])
+        self._next_sst_id = last_num + 1
+
+    def _recover_from_wal(self) -> None:
+        # Replays any un-flushed WAL records into the MemTable on startup
         for rec in self.wal.replay():
-            if rec.op == OP_PUT:
-                self._offsets[rec.key] = rec.offset
+            if rec.op == OP_PUT and rec.value is not None:
+                self.memtable.put(rec.key, rec.value)
             elif rec.op == OP_DELETE:
-                self._offsets[rec.key] = None
+                self.memtable.delete(rec.key)
+
+    def _maybe_flush(self) -> None:
+        if not self.memtable.is_full():
+            return
+
+        sst_path = self.data_dir / f"sstable_{self._next_sst_id:04d}.sst"
+        self._next_sst_id += 1
+
+        new_sst = SSTable.write_from_entries(sst_path, self.memtable.sorted_entries())
+        self.sstables.insert(0, new_sst)
+        self.memtable = MemTable(max_entries=self.memtable_max_entries)
+
+        self.wal.reset()
     def put(self, key: str, value: str) -> None:
-        offset = self.wal.append_put(key, value)
-        self._offsets[key] = offset
-    def get(self, key: str) -> str | None:
-        offset = self._offsets.get(key)
-        if offset is None:
-            return None
-        rec = self.wal.read_at(offset)
-        return rec.value if rec is not None else None
+        self.wal.append_put(key, value)
+        self.memtable.put(key, value)
+        self._maybe_flush()
+
     def delete(self, key: str) -> None:
-        if key in self._offsets and self._offsets[key] is not None:
-            self.wal.append_delete(key)
-            self._offsets[key] = None
+        self.wal.append_delete(key)
+        self.memtable.delete(key)
+        self._maybe_flush()
+
+    def get(self, key: str) -> str | None:
+        found, value = self.memtable.get(key)
+        if found:
+            return value
+
+        for sst in self.sstables:
+            found, value = sst.get(key)
+            if found:
+                return value
+
+        return None
+
     def close(self) -> None:
         self.wal.close()
 
