@@ -4,6 +4,8 @@ from .codec import OP_DELETE, OP_PUT
 from storage_engine.memtable import MemTable
 from storage_engine.sstables import SSTable  # or storage_engine.sstable depending on your filename
 from .wal import WriteAheadLog
+from storage_engine.compaction import compact_sstables
+
 
 
 class StorageEngine:
@@ -45,6 +47,17 @@ class StorageEngine:
             elif rec.op == OP_DELETE:
                 self.memtable.delete(rec.key)
 
+    def compact(self) -> None:
+        """Merges all existing SSTables into one clean SSTable and removes old files."""
+        if len(self.sstables) <= 1:
+            return
+
+        output_path = self.data_dir / f"sstable_{self._next_sst_id:04d}.sst"
+        self._next_sst_id += 1
+
+        compacted = compact_sstables(self.sstables, output_path)
+        self.sstables = [compacted] if compacted is not None else []
+
     def _maybe_flush(self) -> None:
         if not self.memtable.is_full():
             return
@@ -55,8 +68,12 @@ class StorageEngine:
         new_sst = SSTable.write_from_entries(sst_path, self.memtable.sorted_entries())
         self.sstables.insert(0, new_sst)
         self.memtable = MemTable(max_entries=self.memtable_max_entries)
-
         self.wal.reset()
+
+        # Simple compaction trigger once SSTable count grows past threshold
+        if len(self.sstables) >= 4:
+            self.compact()
+            
     def put(self, key: str, value: str) -> None:
         self.wal.append_put(key, value)
         self.memtable.put(key, value)
